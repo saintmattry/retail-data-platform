@@ -1,3 +1,4 @@
+import sys
 import time
 
 import pandas as pd
@@ -6,6 +7,7 @@ from sqlalchemy import text
 import config
 from db import get_source_engine, get_warehouse_engine
 from logger import get_logger
+from retry import with_retries
 
 log = get_logger()
 
@@ -21,6 +23,12 @@ INCREMENTAL_TABLES = {
     "order_items": "order_item_id",
     "payments": "payment_id",
 }
+
+
+def check_connection(engine, name):
+    with engine.connect() as conn:
+        conn.execute(text("select 1"))
+    log.info(f"{name} connection OK")
 
 
 def setup_watermark_table(warehouse):
@@ -117,19 +125,26 @@ def incremental_load(table, pk, source, warehouse):
 
 
 def main():
+    run_started = time.time()
+    total_read = 0
+    exit_code = 0
     log.info("Run started")
+
     source = get_source_engine()
     warehouse = get_warehouse_engine()
     try:
+        with_retries(check_connection, source, "source", label="source connection")
+        with_retries(check_connection, warehouse, "warehouse", label="warehouse connection")
         setup_watermark_table(warehouse)
 
         for table in FULL_TABLES:
             started = time.time()
             try:
-                rows_read = full_load(table, source, warehouse)
-            except Exception as error:
-                log.error(f"{table}: FAILED - {error}")
+                rows_read = with_retries(full_load, table, source, warehouse, label=table)
+            except Exception:
+                log.error(f"{table}: FAILED")
                 raise
+            total_read += rows_read
             total = count_rows(warehouse, table)
             log.info(f"{table}: mode=full read={rows_read} staging_total={total} "
                      f"time={round(time.time() - started, 1)}s")
@@ -137,18 +152,27 @@ def main():
         for table, pk in INCREMENTAL_TABLES.items():
             started = time.time()
             try:
-                mode, rows_read = incremental_load(table, pk, source, warehouse)
-            except Exception as error:
-                log.error(f"{table}: FAILED - {error}")
+                mode, rows_read = with_retries(
+                    incremental_load, table, pk, source, warehouse, label=table
+                )
+            except Exception:
+                log.error(f"{table}: FAILED")
                 raise
+            total_read += rows_read
             total = count_rows(warehouse, table)
             log.info(f"{table}: mode={mode} read={rows_read} staging_total={total} "
                      f"time={round(time.time() - started, 1)}s")
 
-        log.info("Run finished successfully")
+        log.info(f"Run finished successfully: rows_read={total_read} "
+                 f"time={round(time.time() - run_started, 1)}s")
+    except Exception as error:
+        reason = str(error).splitlines()[0] if str(error) else type(error).__name__
+        log.error(f"Run FAILED after {round(time.time() - run_started, 1)}s: {reason}")
+        exit_code = 1
     finally:
         source.dispose()
         warehouse.dispose()
+    sys.exit(exit_code)
 
 
 if __name__ == "__main__":
