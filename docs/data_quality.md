@@ -1,0 +1,2 @@
+- customers: 12 rows with empty email. Plan: keep the row, flag as 'unknown'.
+- orders.status: values like 'Shipped', 'shipped', 'SHIPPED'. Plan: lowercase in the dbt staging model.
